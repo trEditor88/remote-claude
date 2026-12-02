@@ -282,7 +282,7 @@ def kill_tree(p):
         pass
 
 
-BRIDGE_V = 5   # 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
+BRIDGE_V = 6   # 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
 SKIP_DIRS = ('__pycache__', 'node_modules', 'gas', 'remote-claude-inbox')
 
 
@@ -734,9 +734,10 @@ def run_fresh(job, api=None):
    도구·파일·명령 없이 글(+사진)만 주고받는다. 대화 기록은 INBOX/local/<세션>.json(세션 id 'local-<hex>')에 두고,
    서버는 그 id 를 Claude 세션 id 처럼 대화(thread)에 저장했다가 다음 요청 때 돌려준다."""
 LOCAL_MODELS = {'local-fast': ('qwen-fast', False), 'local-next': ('flash-next', True),
-                'local-deepseek': ('deepseek-v4', False), 'local-free': ('flash-next-abliterated', False)}   # (llama-swap 모델 이름, 생각 켜기). 2026-10-29 딥시크·검열 해제판(관리자만)
-LOCAL_NOVISION = {'deepseek-v4'}   # 사진을 못 읽는 모델
-LOCAL_BUDGET = {'deepseek-v4': 25000}   # 지난 대화+새 글 합계 글자 상한. 딥시크는 문맥 32k 토큰이라 더 작게(한글 ≈ 0.4토큰/자 측정, 최악 대비)
+                'local-deepseek': ('deepseek-v4', False), 'local-free': ('flash-next-abliterated', False),
+                'local-dsfree': ('deepseek-v4-abl', False)}   # (llama-swap 모델 이름, 생각 켜기). 2026-10-29 딥시크·검열 해제판(관리자만)
+LOCAL_NOVISION = {'deepseek-v4', 'deepseek-v4-abl'}   # 사진을 못 읽는 모델
+LOCAL_BUDGET = {'deepseek-v4': 25000, 'deepseek-v4-abl': 25000}   # 지난 대화+새 글 합계 글자 상한. 딥시크는 문맥 32k 토큰이라 더 작게(한글 ≈ 0.4토큰/자 측정, 최악 대비)
 LOCAL_BUDGET_DEF = 50000   # 문맥 64k 토큰 모델(5만 자 ≈ 2만 토큰 + 답 자리). 넘치면 답이 한두 글자에서 끊김(2026-10-29 검열 해제판에서 재현)
 LOCAL_DIR = os.path.join(INBOX, 'local')
 LOCAL_SID = re.compile(r'^local-[0-9a-f]{20}$')
