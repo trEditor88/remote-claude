@@ -282,7 +282,7 @@ def kill_tree(p):
         pass
 
 
-BRIDGE_V = 6   # 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
+BRIDGE_V = 7   # 7: 로컬 AI 요청의 mode='think'(생각하기)를 안다. 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
 SKIP_DIRS = ('__pycache__', 'node_modules', 'gas', 'remote-claude-inbox')
 
 
@@ -822,6 +822,7 @@ def local_trim(hist, limit=LOCAL_HIST_CHARS):
 def run_local(job):
     t0 = time.time()
     name, think = LOCAL_MODELS[job['model']]
+    think = think or job.get('mode') == 'think'   # 사이트 '생각하기'(2026-12-03)
     old = local_load(job.get('sessionId'))
     sid = job['sessionId'] if old else 'local-' + os.urandom(10).hex()   # 새 대화거나 Claude 세션이던 대화면 새 기록
     paths = save_files(job)
