@@ -401,6 +401,16 @@ def guard_works():
         return f'rc_guard.py 를 실행하지 못했어요({type(e).__name__})'
 
 
+def cap_alert(why):
+    """하루 API 상한(api_fallback.HARD_CAP·MARGIN)에 닿았으면 관리자에게 하루 한 번 알림(포털 운영 알림 + 폰 푸시, 서버 pcAlert 'api'). 실패해도 예외 없음."""
+    try:
+        if AF and AF.cap_hit(why) and AF.alert_once('cap_alert_day'):
+            post({'action': 'pcAlert', 'key': KEY, 'kind': 'api',
+                  'text': ('[하루 API 상한] 원격 Claude·워커가 ' + ' '.join(str(why).split()) + '. 그때까지 API 키는 안 쓰고 구독으로만 돌려요.')[:300]}, timeout=15)
+    except Exception:
+        pass
+
+
 def api_first_ok(job):
     """'항상 API'(2026-11-25): 서버가 job.api=True 를 준 요청을 처음부터 API 키로 돌려도 되는가.
     관리자 PC 다리(워커 키, sync.json)만. 잠금 다리·연결 코드 다리(다른 계정)는 서버가 켜 줘도 안 씀."""
@@ -432,6 +442,7 @@ def run_api_first(job, fresh):
     if not hid:
         why = ' '.join(str(left).split())[:200]
         print(now(), '항상 API → API 못 씀, 구독으로', jid, ':', why, flush=True)
+        cap_alert(why)
         return None, f'API 를 쓸 수 없어 구독으로 실행했어요({why})'
     print(now(), '항상 API → API 키로 실행', jid, f'(예산 ${left:.2f})', flush=True)
     try:
@@ -452,6 +463,7 @@ def run_api_first(job, fresh):
     b = AF.brief()
     print(now(), '항상 API 끝', jid, ('오류: ' + ' '.join(err.split())[:120]) if err else ('중지됨' if res.get('canceled') else '완료'),
           '· 쓴 돈', usd, f"· 오늘 ${b['used']:.2f}/${b['cap']:g}", flush=True)
+    cap_alert(AF.cap_reason())   # 이번 실행으로 하루 상한에 닿았으면 바로 알림(다음 요청까지 기다리지 않게)
     if err and not res.get('canceled'):
         reason = ''
         if sub == 'error_max_budget_usd':   # 이 요청에 잡아 둔 예산(하루 상한 안)을 다 씀 → 구독으로 이어서
@@ -518,6 +530,7 @@ def run_sub(job, fresh=False, allow_api=True):
     hid, key, left = AF.reserve(who)
     if not hid:
         print(now(), '사용량 한도 · API 대체 안 됨', jid, f'({why}):', ' '.join(str(left).split())[:200], flush=True)
+        cap_alert(left)
         return dict(res, error=(res.get('error') or '')[:200] + f' (API 대체 안 됨: {left})')
     print(now(), '사용량 한도 → API 키로 다시 실행', jid, f'({why}, 예산 ${left:.2f})', flush=True)
     note = ('[구독 사용량 한도 때문에 같은 요청을 API 로 다시 실행합니다. 앞선 시도가 일부 작업을 했을 수 있으니 '
@@ -535,6 +548,7 @@ def run_sub(job, fresh=False, allow_api=True):
     AF.settle(hid, cost, who)
     print(now(), 'API 대체 끝', jid, '오류: ' + ' '.join(str(res2.get('error')).split())[:120] if res2.get('error') else '완료',
           '· 쓴 돈', '알 수 없음(예산 전부로 기록)' if not isinstance(cost, (int, float)) else f'${float(cost):.2f}', flush=True)
+    cap_alert(AF.cap_reason())
     try:   # 서버에 건수 알림(하루 5건 넘으면 관리자 알림). 실패해도 결과는 그대로
         post({'action': 'apiFallbackLog', 'key': KEY, 'who': who[:40]}, timeout=15)
     except Exception:
@@ -602,6 +616,8 @@ def _run(job, fresh=False, api=None):
         sid0 = job.get('sessionId') if job.get('sessionId') and not fresh and not str(job['sessionId']).startswith('local-') else ''
         bb, sb = AF.session_base(sid0) if sid0 else (0.0, 0.0)
         cmd += ['--max-budget-usd', f'{bb + api[1]:.2f}']
+    meter = AF.CostMeter() if api else None   # 실행 중 비용 어림: --max-budget-usd 가 넘치므로(예산 $3 에 $7) 예산에 닿으면 다리가 끈다(2026-12-10)
+    over = False
     guard_seen, danger = 0, []
     if job.get('model') in ('sonnet', 'opus', 'fable', 'haiku'):
         cmd += ['--model', job['model']]
@@ -641,6 +657,11 @@ def _run(job, fresh=False, api=None):
             st['session'] = j.get('session_id') or st['session']
             if AF:
                 AF.stream_mark(j, lim)
+            if meter is not None:
+                meter.add(j)
+                if meter.usd() >= api[1]:
+                    kill_tree(p); over = True
+                    break
             if j.get('type') == 'system' and j.get('subtype') == 'init':
                 st['model'] = j.get('model') or ''
             elif j.get('type') == 'assistant':
@@ -696,6 +717,10 @@ def _run(job, fresh=False, api=None):
            'costUsd': run_cost(final.get('total_cost_usd'), sb) if (final and api) else (final.get('total_cost_usd') if final else None),   # run() 이 빼고 보냄(이번 실행분, 모르면 None)
            '_limit': lim,   # run() 이 빼고 보냄(한도 판별용)
            '_sub': str((final or {}).get('subtype') or ''), '_steps': st.get('tools', 0)}   # run() 이 빼고 보냄('항상 API' 판단: 예산 초과 종류·한 일이 있었나)
+    if over:   # 예산에 닿아 끈 실행: claude 의 비용(result)이 없으므로 어림값으로 정산하고, '예산 초과'로 알린다('항상 API' 는 구독으로 이어 감)
+        out.update(costUsd=meter.usd(), _sub='error_max_budget_usd')
+        msg = f'API 예산(이번 요청 ${api[1]:.2f})에 닿아 PC 가 실행을 멈췄어요(어림 ${meter.usd():.2f}). 하루 API 상한 ${AF.HARD_CAP:g} 를 넘지 않게 하는 장치예요.'
+        return dict(out, result=msg, error=msg[:300])
     if canceled:
         return dict(out, result='', error='', canceled=True)
     if timed_out:

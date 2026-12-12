@@ -574,7 +574,9 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     need_code: "보안 코드를 넣어 주세요.", need_pw: "처음 한 번은 비밀번호로 로그인해 보안 코드를 정해야 해요.", sso_expired: "공유 계정 로그인 코드가 만료됐어요. 다시 열거나 직접 로그인해 주세요.",
     bad_key: "PC 연결 정보가 맞지 않아요. 관리자에게 문의하세요.", bad_request: "요청 형식이 맞지 않아요. 새로고침한 뒤 다시 해 주세요.", bad_json: "요청 형식이 맞지 않아요. 새로고침한 뒤 다시 해 주세요.",
     bad_action: "사이트가 옛 버전이에요. 새로고침해 주세요.", no_binding: "서버 연결 설정에 문제가 있어요. 잠시 뒤 다시 시도해 주세요.",
-    network: "인터넷 연결을 확인해 주세요.", timeout: "서버 응답이 너무 늦어요.", server: "서버 오류가 났어요. 잠시 뒤 다시 시도해 주세요." };
+    network: "인터넷 연결을 확인해 주세요.", timeout: "서버 응답이 너무 늦어요.", server: "서버 오류가 났어요. 잠시 뒤 다시 시도해 주세요.",
+    setup_locked: "보안 코드를 아직 정하지 않은 계정이에요. 관리자가 원격 Claude 허용을 다시 켜 주면(관리자 보안 코드 확인) 7일 안에 로그인해 코드를 정할 수 있어요.",
+    need_rc_code: "보안 코드를 넣어 주세요.", bad_rc_code: "보안 코드가 맞지 않아요.", rc_code_locked: "보안 코드를 여러 번 틀려 30분 동안 잠겼어요.", need_rc_setup: "먼저 설정에서 보안 코드를 정해 주세요.", canceled: "취소했어요." };
   var SUGGEST = [
     { i: "pulse", t: "사이트 상태 점검", p: "시험지·자리 뽑기 사이트와 서버 상태를 점검해 줘(.\\check-project.ps1 -Online). 문제가 있으면 원인과 고칠 방법을 알려 줘." },
     { i: "doc", t: "최신 리포트 요약", p: "reports 폴더에서 가장 최근 리포트를 찾아 핵심만 다섯 줄로 요약해 줘." },
@@ -1223,11 +1225,16 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
           sw.type = "checkbox"; sw.setAttribute("role", "switch"); sw.setAttribute("aria-label", (x.name || x.id) + " 허용"); sw.checked = x.allowed;
           sw.onchange = function () {
             var on = sw.checked; sw.disabled = true;
-            api({ action: "rcUserAllow", userId: x.id, allow: on, device: deviceId(), ua: navigator.userAgent }).then(function (a) {
-              sw.disabled = false;
-              if (!a.ok) { sw.checked = !on; toast(errMsg(a)); return; }
-              x.allowed = on; toast((x.name || x.id) + (on ? " 허용했어요" : " 허용을 껐어요"));
-            });
+            // 허용 켜기는 보안 코드를 다시 확인(12-11: 서버가 코드 없이는 거절). 끄기는 바로
+            (on ? askCode((x.name || x.id) + " 허용", "이 계정이 이 PC로 Claude 요청을 보낼 수 있게 돼요. 보안 코드를 다시 넣어 주세요.", "허용") : Promise.resolve(""))
+              .then(function (c) {
+                if (on && !c) { sw.disabled = false; sw.checked = false; return; }
+                api({ action: "rcUserAllow", userId: x.id, allow: on, code: c || undefined, device: deviceId(), ua: navigator.userAgent }).then(function (a) {
+                  sw.disabled = false;
+                  if (!a.ok) { sw.checked = !on; toast(errMsg(a)); return; }
+                  x.allowed = on; toast((x.name || x.id) + (on ? " 허용했어요" : " 허용을 껐어요"));
+                });
+              });
           };
           li.appendChild(who); li.appendChild(sw); ul.appendChild(li);
         });
