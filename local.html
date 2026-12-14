@@ -580,7 +580,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     rc_dir_unknown: "PC에 없는 폴더가 들어 있어요. 설정을 다시 열어 골라 주세요.",
     rc_no_session: "이 대화엔 아직 이어 갈 Claude 세션이 없어요. 요청이 한 번 끝난 뒤에 보내 주세요.", rc_open_busy: "이 대화에서 실행 중인 요청이 끝난 뒤에 앱으로 보낼 수 있어요.",
     rc_busy: "처리를 기다리는 요청이 이미 3개 있어요. 끝난 뒤 다시 보내 주세요.", rc_running: "실행 중인 요청이 있는 대화는 지울 수 없어요. 끝나거나 중지된 뒤에 지워 주세요.",
-    rc_files_many: "사진은 한 번에 4장까지 보낼 수 있어요.", too_big: "사진이 너무 커요. 다른 사진으로 해 주세요.",
+    rc_files_many: "사진은 한 번에 10장까지 보낼 수 있어요.", rc_files_total: "사진을 모두 합친 크기가 너무 커요. 몇 장을 빼고 보내 주세요.", too_big: "사진이 너무 커요. 다른 사진으로 해 주세요.",
     rc_not_active: "이미 끝난 요청이에요.", bad_code: "보안 코드가 맞지 않아요.", code_expired: "확인 시간이 지났어요. 처음부터 다시 로그인해 주세요.",
     weak_code: "너무 쉬운 코드예요. 같은 숫자 반복이나 연속 숫자는 안 돼요.", bad_code_format: "6자리 숫자로 정해 주세요.", not_found: "대화를 찾지 못했어요. 이미 지워졌을 수 있어요.", bad_scope: "내용이 비었거나 형식이 맞지 않아요. 내용을 확인해 주세요.",
     ai_daily_limit: "오늘 보낼 수 있는 요청을 다 썼어요. 내일 다시 보내 주세요.", bad_token: "로그인이 끝났어요. 다시 로그인해 주세요.",
@@ -621,7 +621,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
   var opts = { model: LOCAL ? "local-fast" : "" };
   // 수정 허용('')/읽기만('plan')은 대화마다 따로: 이 기기에서 고른 값 { 대화 id: { m, at } } ("" = 아직 안 보낸 새 대화). 없으면 그 대화의 마지막 요청 모드, 그것도 없으면 읽기만
   var MKEY = OKEY + ":modes", modes = {}, oldOpen = false, reading = {};
-  var MAX_IMG = 4, pics = [], imgCache = {};   // pics = 보낼 사진 [{ name, data }], imgCache = 받아 온 사진 { id: data URL }
+  var MAX_IMG = 10, PIC_TOTAL = 4500000, pics = [], imgCache = {};   // 2026-12-15 4→10장. 합계는 서버(6MB)보다 넉넉히 아래로 맞춰 줄임(큰 요청 하나가 Worker CPU 한도에 걸리지 않게)   // pics = 보낼 사진 [{ name, data }], imgCache = 받아 온 사진 { id: data URL }
   try { auth = JSON.parse(localStorage.getItem(KEY) || sessionStorage.getItem(KEY) || "null"); } catch (e) {}   // 로그인 유지 = localStorage, 안 함 = sessionStorage(브라우저 닫으면 사라짐)
   var allowNext = false, challenge = "", dangerSeen = null;
   try { var saved = localStorage.getItem(TKEY); if (saved !== null) cur = saved; } catch (e) {}
@@ -1663,7 +1663,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
   }
   function renderHint() {
     var h = $("sendHint"), t = curThread();
-    if (stt && stt.busy) return;   // 듣는 중·받아쓰는 중 안내를 덮지 않게
+    if ((stt && stt.busy) || pdfBusy) return;   // 듣는 중·받아쓰는 중·PDF 읽는 중 안내를 덮지 않게
     if (h.className === "comp-hint bad") return;   // 보내기 오류는 다시 입력할 때까지 둔다
     h.className = "comp-hint";
     if (allowNext) { h.textContent = "⚠ 이번 요청은 배포·삭제 같은 위험 명령도 실행돼요. 보내고 나면 다시 꺼져요."; h.className = "comp-hint danger"; return; }
@@ -1813,28 +1813,118 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     if (imgCache[id]) { im.src = imgCache[id]; return; }
     api({ action: "rcFile", id: id }, 40000).then(function (r) { if (r.ok && r.data) { imgCache[id] = r.data; im.src = r.data; } else im.alt = "사진을 불러오지 못했어요"; });
   }
-  // 사진을 긴 변 1600px JPEG 로 줄인다(서버 한도·전송량)
-  function shrink(file) {
+  // 사진을 긴 변 1600px JPEG 로 줄인다(서버 한도·전송량). src = 파일 또는 이미 만든 data URL(합계가 넘쳐 더 줄일 때)
+  function shrink(src, edge, q) {
+    edge = edge || 1600; q = q || 0.85;
     return new Promise(function (ok, no) {
-      var url = URL.createObjectURL(file), img = new Image();
+      var url = typeof src === "string" ? src : URL.createObjectURL(src), img = new Image(), done = function () { if (url !== src) URL.revokeObjectURL(url); };
       img.onload = function () {
-        var k = Math.min(1, 1600 / Math.max(img.width, img.height)), c = document.createElement("canvas");
+        var k = Math.min(1, edge / Math.max(img.width, img.height)), c = document.createElement("canvas");
         c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
         var g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
-        URL.revokeObjectURL(url); ok(c.toDataURL("image/jpeg", 0.85));
+        done(); ok(c.toDataURL("image/jpeg", q)); c.width = 0;
       };
-      img.onerror = function () { URL.revokeObjectURL(url); no(); };
+      img.onerror = function () { done(); no(); };
       img.src = url;
     });
   }
+  function picsSize() { return pics.reduce(function (a, p) { return a + p.data.length; }, 0); }
+  // 합계가 서버 상한을 넘으면 모든 사진을 한 단계씩 더 줄여 본다(1600→1280→1024→800px)
+  function fitPics() {
+    var lv = [[1280, 0.75], [1024, 0.7], [800, 0.65]], at = 0;
+    function step() {
+      if (picsSize() <= PIC_TOTAL) return Promise.resolve(true);
+      if (at >= lv.length) return Promise.resolve(false);
+      var l = lv[at++];
+      return pics.reduce(function (pr, p) { return pr.then(function () { return shrink(p.data, l[0], l[1]).then(function (d) { if (d.length < p.data.length) p.data = d; }, function () {}); }); }, Promise.resolve())
+        .then(function () { renderPics(); return step(); });
+    }
+    return step();
+  }
   function addPics(list) {
-    var files = Array.prototype.filter.call(list || [], function (f) { return f && /^image\//.test(f.type); });
+    var all = Array.prototype.slice.call(list || []), pdfs = LOCAL ? all.filter(isPdf) : [];
+    if (pdfs.length) { if (pdfs.length > 1) toast("PDF는 한 번에 하나씩 넣어 주세요"); addPdf(pdfs[0]); }
+    var files = all.filter(function (f) { return f && /^image\//.test(f.type); });
     if (!files.length) return;
     if (pics.length + files.length > MAX_IMG) toast(ERR.rc_files_many);
     files.slice(0, MAX_IMG - pics.length).forEach(function (f) {
       var p = { name: f.name || "사진", data: "" }; pics.push(p); renderPics();
-      shrink(f).then(function (d) { p.data = d; renderPics(); }, function () { pics.splice(pics.indexOf(p), 1); renderPics(); toast("이 사진은 열 수 없어요"); });
+      shrink(f).then(function (d) { p.data = d; renderPics(); }, function () { var k = pics.indexOf(p); if (k >= 0) pics.splice(k, 1); renderPics(); toast("이 사진은 열 수 없어요"); });
     });
+  }
+  var PDFJS = "vendor/pdfjs-4.10.38/", PDF_MAX = 60 * 1024 * 1024, PDF_PAGES = 300, pdfLib = null, pdfBusy = false;
+  function isPdf(f) { return !!f && (f.type === "application/pdf" || /\.pdf$/i.test(f.name || "")); }
+  function loadPdfLib() {   // 같은 주소에 둔 pdf.js(사이트 CSP 가 다른 주소 스크립트를 막음)
+    if (!pdfLib) pdfLib = import("./" + PDFJS + "pdf.min.mjs").then(function (m) {
+      var L = m && m.getDocument ? m : window.pdfjsLib;
+      L.GlobalWorkerOptions.workerSrc = new URL(PDFJS + "pdf.worker.min.mjs", location.href).href;
+      return L;
+    }, function (e) { pdfLib = null; throw e; });
+    return pdfLib;
+  }
+  function pdfHint(m, bad) { var h = $("sendHint"); h.textContent = m; h.className = "comp-hint" + (bad ? " bad" : ""); }
+  function addPdf(f) {
+    if (pdfBusy) { toast("앞의 PDF를 읽는 중이에요"); return; }
+    if (sending) { toast("보내는 중이에요. 끝난 뒤에 넣어 주세요"); return; }
+    if (f.size > PDF_MAX) { pdfHint("PDF가 너무 커요(60MB까지).", true); return; }
+    var name = cut(f.name || "PDF", 60), doc = null, mine = [];   // mine = 이 PDF 로 붙인 사진(도중에 실패하면 같이 뺌)
+    pdfBusy = true; updateSend(); pdfHint("PDF 여는 중…");
+    loadPdfLib().then(function (L) {
+      return f.arrayBuffer().then(function (buf) {
+        // 글꼴 표(cMap)는 일꾼(worker) 안에서 받으므로 주소는 꼭 절대 주소로(상대 주소면 일꾼 파일 기준이 돼 404 → 한글 글자를 못 뽑음, 12-15 재현)
+        return L.getDocument({ data: buf, isEvalSupported: false, enableXfa: false, cMapUrl: new URL(PDFJS + "cmaps/", location.href).href, cMapPacked: true, standardFontDataUrl: new URL(PDFJS + "standard_fonts/", location.href).href }).promise;
+      });
+    }).then(function (d) {
+      doc = d;
+      var n = doc.numPages, N = Math.min(n, PDF_PAGES), texts = [], scans = [], i = 0;
+      function readPage() {
+        if (i >= N) return Promise.resolve();
+        var no = ++i; pdfHint("PDF 읽는 중… " + no + " / " + N + "쪽");
+        return doc.getPage(no).then(function (pg) {
+          return pg.getTextContent().then(function (tc) {
+            var t = "";
+            tc.items.forEach(function (it) { if (typeof it.str === "string") t += it.str + (it.hasEOL ? "\n" : ""); });
+            t = t.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+            if (t.replace(/\s/g, "").length >= 20) texts.push({ no: no, t: t }); else scans.push(no);   // 글자가 거의 없는 쪽 = 스캔·그림
+            pg.cleanup();
+          });
+        }).then(readPage);
+      }
+      return readPage().then(function () {
+        var ta = $("prompt"), room = 50000 - ta.value.length - 80, head = "[PDF 「" + name + "」 · " + n + "쪽" + (n > N ? "(앞 " + N + "쪽만 읽음)" : "") + "]", body = "", used = 0;
+        var stop = false;   // 앞쪽부터 차례로, 상한에 닿으면 거기서 멈춤(중간 쪽이 빠지지 않게)
+        texts.forEach(function (x) { if (stop) return; var add = "\n\n--- " + x.no + "쪽 ---\n" + x.t; if (head.length + body.length + add.length <= room) { body += add; used++; } else stop = true; });
+        var free = MAX_IMG - pics.length, shot = scans.slice(0, Math.max(0, free)), j = 0;
+        function renderScan() {
+          if (j >= shot.length) return Promise.resolve();
+          var no = shot[j++]; pdfHint("스캔된 쪽을 사진으로 바꾸는 중… " + j + " / " + shot.length);
+          return doc.getPage(no).then(function (pg) {
+            var v1 = pg.getViewport({ scale: 1 }), k = Math.min(4, 1600 / Math.max(v1.width, v1.height)), v = pg.getViewport({ scale: k }), c = document.createElement("canvas");
+            c.width = Math.round(v.width); c.height = Math.round(v.height);
+            var g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+            return pg.render({ canvasContext: g, viewport: v }).promise.then(function () {
+              if (pics.length < MAX_IMG) { var q = { name: name + " " + no + "쪽", data: c.toDataURL("image/jpeg", 0.85) }; pics.push(q); mine.push(q); }
+              c.width = 0; pg.cleanup(); renderPics();
+            });
+          }).then(renderScan);
+        }
+        return renderScan().then(function () {
+          var msg = [];
+          if (used) { ta.value = head + body + (ta.value.trim() ? "\n\n" + ta.value : "\n\n"); grow(); msg.push("글 " + used + "쪽을 넣었어요"); }
+          if (used < texts.length) msg.push("글자 상한(5만 자) 때문에 " + (texts.length - used) + "쪽은 빠졌어요");
+          if (mine.length) msg.push("글자가 없는 " + mine.length + "쪽은 사진으로 붙였어요");
+          if (scans.length > mine.length) msg.push("사진 자리(" + MAX_IMG + "장)가 모자라 " + (scans.length - mine.length) + "쪽은 빠졌어요");
+          if (!used && !mine.length) msg.push("넣을 내용을 찾지 못했어요");
+          var bad = used < texts.length || scans.length > mine.length || (!used && !mine.length);
+          pdfBusy = false; updateSend(); pdfHint(msg.join(". ") + ".", bad); if (!bad) setTimeout(function () { if (!pdfBusy) renderHint(); }, 6000);
+          ta.focus();
+        });
+      });
+    }).catch(function (e) {
+      if (mine.length) { pics = pics.filter(function (x) { return mine.indexOf(x) < 0; }); renderPics(); }   // 반쯤 붙은 사진은 뺀다(글도 안 넣었으니 모두 없던 일로)
+      pdfBusy = false; updateSend();
+      pdfHint(e && e.name === "PasswordException" ? "암호가 걸린 PDF는 열 수 없어요." : e && e.name === "InvalidPDFException" ? "PDF 파일이 아니거나 망가졌어요." : "PDF를 읽지 못했어요. 다시 해 주세요.", true);
+    }).then(function () { if (doc) doc.destroy(); });
   }
   function renderPics() {
     var t = $("thumbs"); t.textContent = ""; t.hidden = !pics.length;
@@ -1848,7 +1938,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     updateSend();
   }
   function updateSend() {
-    var n = $("prompt").value.length, c = $("count"), busy = pics.some(function (p) { return !p.data; });
+    var n = $("prompt").value.length, c = $("count"), busy = pdfBusy || pics.some(function (p) { return !p.data; });
     var max = LOCAL ? 50000 : 4000;   // 로컬 AI 는 5만 자(서버도 같음)
     // 받아쓴 글을 넣어 글자 수 상한을 넘으면 못 보냄(서버가 뒤를 잘라 아래에 적은 요청이 사라지지 않게 — 검토 2026-12-14)
     $("send").disabled = sending || busy || n > max || !($("prompt").value.trim() || pics.length);
@@ -1872,7 +1962,18 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
   }
   function sendHintError(msg) { var h = $("sendHint"); h.textContent = msg; h.className = "comp-hint bad"; }
   function send() {
-    var text = $("prompt").value.trim(); if ((!text && !pics.length) || sending || pics.some(function (p) { return !p.data; })) return;
+    var text = $("prompt").value.trim(); if ((!text && !pics.length) || sending || pdfBusy || pics.some(function (p) { return !p.data; })) return;
+    if (picsSize() > PIC_TOTAL) {   // 사진 합계가 넘치면 한 단계씩 더 줄인 뒤 다시 보낸다
+      var fitCur = cur, fitText = text, fitN = pics.length;
+      sending = true; updateSend(); $("sendHint").textContent = "사진을 줄이는 중…";
+      fitPics().then(function (ok) {
+        sending = false; updateSend();
+        if (!ok) { sendHintError(ERR.rc_files_total); return; }
+        if (cur !== fitCur || $("prompt").value.trim() !== fitText || pics.length !== fitN) { sendHintError("사진을 줄였어요. 그사이 바뀐 게 있어서 보내지 않았어요. 확인하고 다시 보내 주세요."); return; }
+        send();
+      });
+      return;
+    }
     sending = true; updateSend(); $("sendHint").className = "comp-hint";
     var mode = LOCAL ? (thinkOn() ? "think" : "") : threadMode(cur), body = { action: "rcSubmit", prompt: text, model: opts.model, mode: mode, allow: allowNext };
     if (allowNext) body.code = allowCode;
@@ -2110,6 +2211,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
   $("composer").addEventListener("submit", function (e) { e.preventDefault(); send(); });
   $("attach").addEventListener("click", function () { $("fileIn").click(); });
   $("fileIn").addEventListener("change", function () { addPics(this.files); this.value = ""; });
+  if (LOCAL) { $("fileIn").accept = "image/*,application/pdf,.pdf"; $("attach").title = "사진·PDF 붙이기(붙여넣기·끌어놓기도 돼요)"; $("attach").setAttribute("aria-label", "사진·PDF 붙이기"); }
   $("audioBtn").addEventListener("click", function () { $("audioIn").click(); });
   $("audioIn").addEventListener("change", function () { addAudio(this.files && this.files[0]); this.value = ""; });
   $("mic").addEventListener("click", function () { if (stt.rec) micStop(false); else if (stt.busy) { stt.cancel = true; sttHint("그만두는 중…"); } else micStart(); });

@@ -1079,7 +1079,8 @@ def run_local(job):
         shutil.rmtree(job_files_dir(job), ignore_errors=True)
         return {'sessionId': job.get('sessionId') or '', 'usedModel': name, 'turns': 0, 'danger': '', 'result': '', 'sec': round(time.time() - t0),
                 'error': f'글이 {len(text):,}자라 이 모델이 한 번에 읽을 수 있는 양(약 {budget:,}자)을 넘어요. 나눠서 보내 주세요.'}
-    hist = local_trim(old, min(LOCAL_HIST_CHARS, budget - len(text)))   # 지난 대화+새 글이 budget 안에 들게(긴 글 한 짝도 줄임)
+    # 사진 한 장 ≈ 2~3천 토큰(긴 변 1600px). 2026-12-15 부터 10장까지 오므로 그만큼 지난 대화를 덜 붙여 문맥이 넘치지 않게
+    hist = local_trim(old, max(0, min(LOCAL_HIST_CHARS, budget - len(text)) - 2500 * len(paths)))   # 지난 대화+새 글이 budget 안에 들게(긴 글 한 짝도 줄임)
     body = {'model': name, 'stream': True, 'max_tokens': 16384 if think else 8192,
             'messages': [{'role': 'system', 'content': local_system()}] + hist + [{'role': 'user', 'content': content}],
             'chat_template_kwargs': {'enable_thinking': think}}
