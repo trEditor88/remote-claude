@@ -282,7 +282,7 @@ def kill_tree(p):
         pass
 
 
-BRIDGE_V = 8   # 8: 음성 받아쓰기(rcTake 응답의 stt·sttHot, 관리자 PC 다리만). 7: 로컬 AI 요청의 mode='think'(생각하기)를 안다. 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
+BRIDGE_V = 9   # 9: local-glm(2호기)·local-gemma(5호기)·local-fast4abl(4호기 해제판)을 안다. 8: 음성 받아쓰기(rcTake 응답의 stt·sttHot, 관리자 PC 다리만). 7: 로컬 AI 요청의 mode='think'(생각하기)를 안다. 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
 SKIP_DIRS = ('__pycache__', 'node_modules', 'gas', 'remote-claude-inbox')
 
 
@@ -965,11 +965,14 @@ def run_fresh(job, api=None):
 """ ── 로컬 AI(2026-10-14): 모델이 local-* 인 요청은 Claude 대신 이 PC 의 로컬 LLM(llama-swap, OpenAI 호환)으로 답한다 ──
    도구·파일·명령 없이 글(+사진)만 주고받는다. 대화 기록은 INBOX/local/<세션>.json(세션 id 'local-<hex>')에 두고,
    서버는 그 id 를 Claude 세션 id 처럼 대화(thread)에 저장했다가 다음 요청 때 돌려준다."""
-LOCAL_MODELS = {'local-fast': ('qwen-fast', False), 'local-next': ('flash-next', True),
-                'local-deepseek': ('deepseek-v4', False), 'local-free': ('flash-next-abliterated', False),
-                'local-dsfree': ('deepseek-v4-abl', False), 'local-fast4': ('qwen4-q4', False)}   # (llama-swap 모델 이름, 생각 켜기). 2026-10-29 딥시크·검열 해제판(관리자만)
-LOCAL_NOVISION = {'deepseek-v4', 'deepseek-v4-abl'}   # 사진을 못 읽는 모델
-LOCAL_BUDGET = {'deepseek-v4': 25000, 'deepseek-v4-abl': 25000}   # 지난 대화+새 글 합계 글자 상한. 딥시크는 문맥 32k 토큰이라 더 작게(한글 ≈ 0.4토큰/자 측정, 최악 대비)
+LOCAL_MODELS = {'local-fast': ('qwen4-q4', False), 'local-next': ('flash-next', True),
+                'local-deepseek': ('deepseek-v41', False), 'local-free': ('flash-next-abliterated', False),
+                'local-dsfree': ('deepseek-v41-abl', False), 'local-fast4': ('qwen4-q4', False),
+                'local-glm': ('glm53-flash', False), 'local-gemma': ('gemma4-e4b', False), 'local-fast4abl': ('qwen4-abl', False)}   # (llama-swap 모델 이름, 생각 켜기). 2026-10-29 딥시크·검열 해제판(관리자만). 2026-12-15 호기 이름으로 정리: 1 딥식 deepseek-v41 · 2 지미 glm53-flash · 3 넥스 flash-next · 4 패스 qwen4-q4 · 5 젬마 gemma4-e4b, local-fast(지운 옛 Qwen3.6)는 4호기로
+LOCAL_NOVISION = {'deepseek-v41': '딥시크', 'deepseek-v41-abl': '딥시크', 'gemma4-e4b': '젬마'}   # 사진을 못 읽는 모델(안내에 쓸 이름)
+LOCAL_BUDGET = {'deepseek-v41': 25000, 'deepseek-v41-abl': 25000, 'glm53-flash': 25000, 'gemma4-e4b': 1500}   # 2호기도 문맥 32k. 젬마는 32k 를 8칸으로 나눠 한 칸 4k 토큰뿐이라 아주 짧게. 딥시크: 지난 대화+새 글 합계 글자 상한. 딥시크는 문맥 32k 토큰이라 더 작게(한글 ≈ 0.4토큰/자 측정, 최악 대비)
+LOCAL_SMALL = {'gemma4-e4b'}   # 문맥 한 칸이 작은 모델(4k 토큰)
+LOCAL_OWN_THINK = {'glm53-flash', 'gemma4-e4b'}   # 생각 설정을 llama-swap 이 정함(2호기 = 늘 high: 블라인드 비교에서 low 는 코드 2/10, 젬마 = --reasoning off) → enable_thinking 을 안 보냄
 LOCAL_BUDGET_DEF = 50000   # 문맥 64k 토큰 모델(5만 자 ≈ 2만 토큰 + 답 자리). 넘치면 답이 한두 글자에서 끊김(2026-10-29 검열 해제판에서 재현)
 LOCAL_DIR = os.path.join(INBOX, 'local')
 LOCAL_SID = re.compile(r'^local-[0-9a-f]{20}$')
@@ -1065,7 +1068,7 @@ def run_local(job):
     if paths and name in LOCAL_NOVISION:
         shutil.rmtree(job_files_dir(job), ignore_errors=True)
         return {'sessionId': job.get('sessionId') or '', 'usedModel': name, 'turns': 0, 'danger': '', 'result': '', 'sec': round(time.time() - t0),
-                'error': '딥시크는 사진을 읽지 못해요. 사진은 다른 모델로 보내 주세요.'}
+                'error': LOCAL_NOVISION[name] + '는 사진을 읽지 못해요. 사진은 다른 모델로 보내 주세요.'}
     text = '' if job['prompt'] == '(사진)' and paths else job['prompt']
     content = text or '이 사진을 설명해 줘.'
     if paths:
@@ -1081,9 +1084,12 @@ def run_local(job):
                 'error': f'글이 {len(text):,}자라 이 모델이 한 번에 읽을 수 있는 양(약 {budget:,}자)을 넘어요. 나눠서 보내 주세요.'}
     # 사진 한 장 ≈ 2~3천 토큰(긴 변 1600px). 2026-12-15 부터 10장까지 오므로 그만큼 지난 대화를 덜 붙여 문맥이 넘치지 않게
     hist = local_trim(old, max(0, min(LOCAL_HIST_CHARS, budget - len(text)) - 2500 * len(paths)))   # 지난 대화+새 글이 budget 안에 들게(긴 글 한 짝도 줄임)
-    body = {'model': name, 'stream': True, 'max_tokens': 16384 if think else 8192,
-            'messages': [{'role': 'system', 'content': local_system()}] + hist + [{'role': 'user', 'content': content}],
-            'chat_template_kwargs': {'enable_thinking': think}}
+    if name in LOCAL_SMALL and sum(len(m['content']) for m in hist) > max(0, budget - len(text)):
+        hist = []   # 젬마: local_trim 은 한 짝을 400자 밑으로 안 줄이므로, 그래도 넘치면 지난 대화를 빼서 4k 칸을 지킨다
+    body = {'model': name, 'stream': True, 'max_tokens': 1500 if name in LOCAL_SMALL else 16384 if think else 8192,   # 젬마는 한 칸 4k 토큰
+            'messages': [{'role': 'system', 'content': local_system()}] + hist + [{'role': 'user', 'content': content}]}
+    if name not in LOCAL_OWN_THINK:
+        body['chat_template_kwargs'] = {'enable_thinking': think}
     req = urllib.request.Request(local_url() + '/v1/chat/completions', data=json.dumps(body).encode('utf-8'),
                                  headers={'Content-Type': 'application/json'})
     out = {'sessionId': sid, 'usedModel': name, 'turns': 0, 'danger': ''}
