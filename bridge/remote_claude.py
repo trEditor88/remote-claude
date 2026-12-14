@@ -282,7 +282,7 @@ def kill_tree(p):
         pass
 
 
-BRIDGE_V = 7   # 7: 로컬 AI 요청의 mode='think'(생각하기)를 안다. 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
+BRIDGE_V = 8   # 8: 음성 받아쓰기(rcTake 응답의 stt·sttHot, 관리자 PC 다리만). 7: 로컬 AI 요청의 mode='think'(생각하기)를 안다. 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
 SKIP_DIRS = ('__pycache__', 'node_modules', 'gas', 'remote-claude-inbox')
 
 
@@ -349,6 +349,213 @@ def with_files(prompt, paths):
             '(.jpg 기본 앱이 없어 경로만 주면 "앱 선택" 창이 뜸).]']
     head += [f'- {p}' for p in paths]
     return '\n'.join(head) + '\n\n' + ('' if prompt == '(사진)' else prompt)
+
+
+# ── 음성 받아쓰기(v8, 2026-12-14): 사이트 마이크·음성 파일 → 서버(rcSttInit/Part) → 여기서 받아 faster-whisper(rc_stt.py) → rcSttDone ──
+# 관리자 PC 다리만(남의 PC·잠금 다리는 안 함). 받아쓰기는 따로 된 프로세스(rc_stt.py)라 CUDA·디코더가 터져도 다리는 살아 있다.
+# 서버가 'sttHot'(사이트가 마이크를 누름·기다리는 중)을 주면 1초마다 확인하고 일꾼을 미리 켜 둔다. 일꾼은 놀면 스스로 끝남(GPU 3분·CPU 10분)
+STT_SCRIPT = os.path.join(HERE, 'rc_stt.py')
+STT_DIR = os.path.join(INBOX, 'stt')
+STT_EXTS = ('m4a', 'mp3', 'wav', 'ogg', 'webm', 'aac', 'mp4', 'opus', 'flac')
+STT_ID = re.compile(r'[A-Za-z0-9]{24}')   # fullmatch 로만 씀
+STT_MAX_BYTES = 30 * 1024 * 1024
+STT_WAIT_S = {'mic': 300, 'file': 75 * 60}   # 받아쓰기 결과를 기다리는 최대 시간(CPU 로 40분 파일 여유)
+STT_HOT = [0.0]       # 이 시각까지 1초마다 확인
+_stt_lock = threading.Lock()
+_stt = {'proc': None, 'q': None, 'busy': False, 'starting': False, 'fail_at': 0.0}
+
+
+def stt_on():
+    return LEGACY_MODE and not LOCKED and os.path.isfile(STT_SCRIPT)
+
+
+def stt_worker():
+    """받아쓰기 일꾼(rc_stt.py)을 켜서(이미 켜져 있으면 그대로) (proc, 줄 큐) 를 돌려준다. 준비 줄을 못 받으면 None."""
+    with _stt_lock:
+        p = _stt['proc']
+        if p and p.poll() is None:
+            return p, _stt['q']
+        if time.time() - _stt['fail_at'] < 60:   # 방금 켜기에 실패했으면 1분 쉼(1초마다 프로세스를 다시 띄우지 않게)
+            return None
+        lp = os.path.join(HERE, 'rc_stt.log')
+        try:
+            if os.path.isfile(lp) and os.path.getsize(lp) > 1_000_000:
+                os.replace(lp, lp + '.old')
+        except OSError:
+            pass
+        err = open(lp, 'a', encoding='utf-8')
+        # -P: 스크립트 폴더(tools)를 모듈 경로 앞에 넣지 않음(같은 이름 파일이 표준 모듈을 가로채지 않게), -E: PYTHON* 환경변수 무시
+        p = subprocess.Popen([console_python(), '-P', '-E', '-X', 'utf8', STT_SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                             text=True, encoding='utf-8', cwd=INBOX if os.path.isdir(INBOX) else HERE, creationflags=NO_WINDOW, env=child_env())
+        err.close()   # 자식이 물려받았으니 다리 쪽 핸들은 닫음
+        q = queue.Queue()
+
+        def reader():
+            for line in p.stdout:
+                try:
+                    q.put(json.loads(line))
+                except Exception:
+                    pass
+            q.put(None)
+        threading.Thread(target=reader, daemon=True).start()
+        try:
+            first = q.get(timeout=180)   # 모델 올리기(처음 받을 때는 더 걸림)
+        except queue.Empty:
+            first = None
+        while first and 'log' in first:
+            print(time.strftime('%Y-%m-%d %H:%M:%S'), '받아쓰기', first['log'], flush=True)
+            try:
+                first = q.get(timeout=180)
+            except queue.Empty:
+                first = None
+        if not first or not first.get('ready'):
+            try:
+                p.kill()
+            except Exception:
+                pass
+            _stt['fail_at'] = time.time()
+            print(time.strftime('%Y-%m-%d %H:%M:%S'), '받아쓰기 일꾼 켜기 실패(rc_stt.log 확인)', flush=True)
+            return None
+        _stt['proc'], _stt['q'] = p, q
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), '받아쓰기 일꾼 켬', first.get('dev'), flush=True)
+        return p, q
+
+
+def stt_warm():
+    """일꾼을 미리 켬. 켜는 중·이미 켜짐·받아쓰는 중이면 아무것도 안 함(1초마다 불려도 스레드가 쌓이지 않게)."""
+    p = _stt['proc']
+    if not stt_on() or _stt['busy'] or _stt['starting'] or (p and p.poll() is None) or time.time() - _stt['fail_at'] < 60:
+        return
+    _stt['starting'] = True
+
+    def go():
+        try:
+            stt_worker()
+        finally:
+            _stt['starting'] = False
+    threading.Thread(target=go, daemon=True).start()
+
+
+def stt_clean():
+    """다리가 받아쓰다 꺼져 남은 오디오(개인 음성)를 지움. 다리가 켜질 때 한 번."""
+    for f in glob.glob(os.path.join(STT_DIR, '*')):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def stt_handle(st):
+    """서버가 넘긴 받아쓰기 하나: 오디오 조각 받기 → 일꾼에 넘기기 → 글 보내기. 오디오 파일은 끝나면 지운다."""
+    sid, ext, kind = str(st.get('id') or ''), str(st.get('ext') or ''), 'file' if st.get('kind') == 'file' else 'mic'
+    path, t0 = None, time.time()
+    res = {'error': 'stt_fail'}
+    try:
+        chunks, size = int(st.get('chunks') or 0), int(st.get('size') or 0)
+        if not STT_ID.fullmatch(sid) or ext not in STT_EXTS or not (0 < size <= STT_MAX_BYTES) or not (0 < chunks <= 200):
+            res = {'error': 'no_file'}
+            return
+        os.makedirs(STT_DIR, exist_ok=True)
+        path = os.path.join(STT_DIR, f'{sid}.{ext}')
+        with open(path, 'wb') as f:
+            for i in range(chunks):
+                r = post({'action': 'rcSttFetch', 'key': KEY, 'id': sid, 'i': i}, timeout=60)
+                if not r.get('ok'):
+                    res = {'error': 'fetch_fail'}
+                    return
+                f.write(base64.b64decode(r['data'], validate=True))
+        if os.path.getsize(path) != size:
+            res = {'error': 'fetch_fail'}
+            return
+        # 살아 있다는 표시·그만두기 확인: 30초마다(일꾼을 켜는 동안에도). 사이트가 그만두어 서버에 행이 없으면(not_found) 일꾼을 끄고 끝냄
+        done, gone, prog = threading.Event(), [False], [0]
+
+        def beat():
+            while not done.wait(30):
+                try:
+                    pr = post({'action': 'rcSttProg', 'key': KEY, 'id': sid, 'prog': prog[0]}, timeout=15)
+                except Exception:
+                    continue
+                if pr.get('error') == 'not_found':
+                    gone[0] = True
+                    p2 = _stt['proc']
+                    if p2 and p2.poll() is None and not done.is_set():
+                        p2.kill()
+                    return
+        threading.Thread(target=beat, daemon=True).start()
+        try:
+            w = stt_worker()
+            if not w or gone[0]:
+                return
+            proc, q = w
+            while not q.empty():   # 지난번에 남은 줄 버리기
+                q.get_nowait()
+            proc.stdin.write(json.dumps({'path': path, 'kind': kind}) + '\n')
+            proc.stdin.flush()
+            last = 0.0
+            while True:
+                try:
+                    o = q.get(timeout=5)
+                except queue.Empty:
+                    o = {}
+                if o is None or gone[0]:   # 일꾼이 죽음·사이트가 그만둠
+                    return
+                if time.time() - t0 > STT_WAIT_S[kind]:
+                    proc.kill()
+                    return
+                if not o:
+                    continue
+                if 'prog' in o:
+                    prog[0] = int(o.get('prog') or 0)
+                    if time.time() - last > 3:   # 진행률은 3초에 한 번만 서버로
+                        last = time.time()
+                        try:
+                            pr = post({'action': 'rcSttProg', 'key': KEY, 'id': sid, 'prog': prog[0]}, timeout=15)
+                            if pr.get('error') == 'not_found':
+                                gone[0] = True
+                                proc.kill()
+                                return
+                        except Exception:
+                            pass
+                    continue
+                if 'log' in o:
+                    continue
+                if o.get('ok'):
+                    res = {'text': str(o.get('text') or ''), 'dur': o.get('dur') or 0}
+                else:
+                    res = {'error': str(o.get('error') or 'stt_fail'), 'dur': o.get('dur') or 0}
+                return
+        finally:
+            done.set()
+    except Exception as e:
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), '받아쓰기 오류', sid, e, flush=True)
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        try:
+            post({'action': 'rcSttDone', 'key': KEY, 'id': sid, **res}, timeout=30)
+        except Exception as e:
+            print(time.strftime('%Y-%m-%d %H:%M:%S'), '받아쓰기 결과 보내기 실패', sid, e, flush=True)
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), '받아쓰기', sid, kind, f'{time.time() - t0:.1f}초', res.get('error') or f"{len(res.get('text', ''))}자", flush=True)
+        _stt['busy'] = False
+
+
+def stt_from_take(r):
+    """rcTake 응답의 sttHot·stt 처리(take 가 부름)."""
+    if not stt_on():
+        return
+    if r.get('sttHot'):
+        STT_HOT[0] = time.time() + 20   # 서버 표시가 꺼져도 20초는 더 빨리 확인
+        if not r.get('stt'):
+            stt_warm()
+    st = r.get('stt')
+    if st and isinstance(st, dict) and not _stt['busy']:
+        _stt['busy'] = True
+        STT_HOT[0] = time.time() + 30
+        threading.Thread(target=stt_handle, args=(st,), daemon=True).start()
 
 
 GUARD = os.path.join(HERE, 'rc_guard.py')
@@ -760,7 +967,7 @@ def run_fresh(job, api=None):
    서버는 그 id 를 Claude 세션 id 처럼 대화(thread)에 저장했다가 다음 요청 때 돌려준다."""
 LOCAL_MODELS = {'local-fast': ('qwen-fast', False), 'local-next': ('flash-next', True),
                 'local-deepseek': ('deepseek-v4', False), 'local-free': ('flash-next-abliterated', False),
-                'local-dsfree': ('deepseek-v4-abl', False)}   # (llama-swap 모델 이름, 생각 켜기). 2026-10-29 딥시크·검열 해제판(관리자만)
+                'local-dsfree': ('deepseek-v4-abl', False), 'local-fast4': ('qwen4-q4', False)}   # (llama-swap 모델 이름, 생각 켜기). 2026-10-29 딥시크·검열 해제판(관리자만)
 LOCAL_NOVISION = {'deepseek-v4', 'deepseek-v4-abl'}   # 사진을 못 읽는 모델
 LOCAL_BUDGET = {'deepseek-v4': 25000, 'deepseek-v4-abl': 25000}   # 지난 대화+새 글 합계 글자 상한. 딥시크는 문맥 32k 토큰이라 더 작게(한글 ≈ 0.4토큰/자 측정, 최악 대비)
 LOCAL_BUDGET_DEF = 50000   # 문맥 64k 토큰 모델(5만 자 ≈ 2만 토큰 + 답 자리). 넘치면 답이 한두 글자에서 끊김(2026-10-29 검열 해제판에서 재현)
@@ -1112,13 +1319,18 @@ APISTAT_SENT = [None, 0.0]   # API 사용 요약(관리자 PC 다리만, 사이�
 BOOT = False   # 계속 실행할 때만 True: 첫 확인에서 서버가 '실행 중'으로 남은 옛 요청(다리가 꺼지며 끊긴 것)을 정리한다
 
 
-def take():
-    """서버에서 요청 하나 받기(없으면 None). 같은 대화의 요청은 서버가 앞 요청이 끝난 뒤에만 넘긴다."""
+def take(no_job=False):
+    """서버에서 요청 하나 받기(없으면 None). 같은 대화의 요청은 서버가 앞 요청이 끝난 뒤에만 넘긴다.
+    no_job: 자리가 꽉 찼을 때 받아쓰기만 확인(서버가 요청은 주지 않음, v8)."""
     global BOOT
     if time.time() < KEY_BACKOFF[0]:
         return None
     flush_pending()
     body = {'action': 'rcTake', 'key': KEY, 'boot': BOOT, 'dir': ROOT, 'pc': socket.gethostname()[:40], 'v': BRIDGE_V}
+    if stt_on():
+        body['sttBusy'] = bool(_stt['busy'])
+        if no_job:
+            body['noJob'] = True
     folders = folder_list()
     if BOOT or folders != FOLDERS_SENT[0] or time.time() - FOLDERS_SENT[1] > 600:   # 켜질 때·바뀔 때·10분마다
         body['folders'] = folders
@@ -1139,6 +1351,10 @@ def take():
     if 'apiStat' in body and r.get('ok'):
         APISTAT_SENT[:] = [body['apiStat'], now]
     BOOT = False
+    try:
+        stt_from_take(r)
+    except Exception as e:
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), '받아쓰기 받기 오류', e, flush=True)
     if r.get('error') == 'bad_key':   # 연결 코드가 취소됐거나(허용 끔·새 코드 발급) 워커 키가 바뀜 → 기록에 남기고 10분 쉼
         KEY_BACKOFF[0] = time.time() + 600
         print(time.strftime('%Y-%m-%d %H:%M:%S'), '서버가 연결 코드를 거절함(bad_key) — 사이트에서 연결 코드를 다시 만들었거나 허용이 꺼졌어요. 10분 뒤 다시 확인', flush=True)
@@ -1225,6 +1441,8 @@ if __name__ == '__main__':
     if not LEGACY_MODE and sys.stdout.isatty():
         print('이 창을 닫으면 멈춰요. 자동으로 켜려면: python remote_claude.py --install', flush=True)
     BOOT = True
+    if stt_on():
+        stt_clean()
     idle_since = time.time()
     busy = []   # 실행 중인 요청 스레드(최대 MAX_PAR 개 동시, 2026-10-14)
     print(time.strftime('%Y-%m-%d %H:%M:%S'), f'동시 실행 최대 {MAX_PAR}개', flush=True)
@@ -1247,7 +1465,10 @@ if __name__ == '__main__':
                     th.start(); busy.append(th)
                     idle_since = time.time()
                     continue   # 바로 하나 더 받을 수 있는지 확인
+            elif stt_on():   # 자리가 꽉 차도 음성 받아쓰기는 받는다(Claude 요청은 안 받음)
+                take(no_job=True)
         except Exception as e:
             print(time.strftime('%Y-%m-%d %H:%M:%S'), '오류', e, flush=True)
         # 실행 중이거나 2분 안에 받았으면 5초, 아니면 15초마다(서버 무료 한도 아끼기)
-        time.sleep(POLL_S if busy or time.time() - idle_since < 120 else IDLE_POLL_S)
+        # 음성 받아쓰기를 기다리는 중(sttHot)이면 1초마다
+        time.sleep(1 if time.time() < STT_HOT[0] else POLL_S if busy or time.time() - idle_since < 120 else IDLE_POLL_S)
