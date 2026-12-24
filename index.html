@@ -317,6 +317,8 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
 @media (pointer:coarse){.attach,.mic{width:40px;height:40px}}
 .comp-hint{font-size:.75rem;color:var(--muted);margin:4px 6px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .comp-hint.bad{color:var(--red);white-space:normal}
+.comp-hint.api{white-space:normal;display:flex;align-items:center;gap:8px}
+.comp-hint.api button{flex-shrink:0;min-height:36px;padding:0 10px;border:1px solid var(--border);border-radius:var(--r-pill);background:var(--canvas);color:var(--blue);font:inherit;font-weight:600}
 @media (pointer:coarse){.seg span{line-height:30px}.sel{min-height:40px}}
 
 /* 보안·설정 */
@@ -556,6 +558,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
 <dialog class="dlg" id="dlg" aria-labelledby="dlgTitle"></dialog>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
+<script src="rcapi.js?v=1"></script>
 <script>
 (function () {
   "use strict";
@@ -594,6 +597,8 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     network: "인터넷 연결을 확인해 주세요.", timeout: "서버 응답이 너무 늦어요.", server: "서버 오류가 났어요. 잠시 뒤 다시 시도해 주세요.",
     setup_locked: "보안 코드를 아직 정하지 않은 계정이에요. 관리자가 원격 Claude 허용을 다시 켜 주면(관리자 보안 코드 확인) 7일 안에 로그인해 코드를 정할 수 있어요.",
     need_rc_code: "보안 코드를 넣어 주세요.", bad_rc_code: "보안 코드가 맞지 않아요.", rc_code_locked: "보안 코드를 여러 번 틀려 30분 동안 잠겼어요.", need_rc_setup: "먼저 설정에서 보안 코드를 정해 주세요.", canceled: "취소했어요." };
+  var RA = LOCAL ? null : window.RcApi || null;   // PC 없이 API로 답하기(rcapi.js). 못 불러오면 예전처럼 PC를 기다림
+  if (RA) Object.assign(ERR, RA.ERR);
   var SUGGEST = [
     { i: "pulse", t: "사이트 상태 점검", p: "시험지·자리 뽑기 사이트와 서버 상태를 점검해 줘(.\\check-project.ps1 -Online). 문제가 있으면 원인과 고칠 방법을 알려 줘." },
     { i: "doc", t: "최신 리포트 요약", p: "reports 폴더에서 가장 최근 리포트를 찾아 핵심만 다섯 줄로 요약해 줘." },
@@ -723,6 +728,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
   }
   function saveFolds() { try { localStorage.setItem(FKEY, JSON.stringify(Array.from(folds))); } catch (e) {} }
   function pcOnline() { return pcSeenAt > 0 && serverNow() - pcSeenAt < 75000; }
+  function apiReady() { return !!RA && pcSeenAt >= 0 && !pcOnline() && RA.ready(); }
   function nearBottom() { var d = document.documentElement; return d.scrollHeight - (window.scrollY + window.innerHeight) < 160; }
   function toBottom() { window.scrollTo(0, document.documentElement.scrollHeight); }
   function toast(msg) { var t = $("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 2600); }
@@ -1456,7 +1462,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
       run.appendChild(live); ai.appendChild(run);
     }
     if (!ACTIVE[x.status]) {
-      if (x.status === "canceled" && !out) ai.appendChild(el("p", "wait", LOCAL ? "중지했어요." : "중지했어요. 그때까지 바뀐 파일은 그대로 남아 있어요."));
+      if (x.status === "canceled" && !out) ai.appendChild(el("p", "wait", LOCAL ? "중지했어요." : x.info && x.info.via === "api" ? "중지했어요." : "중지했어요. 그때까지 바뀐 파일은 그대로 남아 있어요."));
       if (out) {
         var body = el("div", "md" + (x.status === "error" ? " err" : "")), long = out.length > 1600 || out.split("\n").length > 28;
         body.appendChild(md(out));
@@ -1672,6 +1678,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     if (h.className === "comp-hint bad") return;   // 보내기 오류는 다시 입력할 때까지 둔다
     h.className = "comp-hint";
     if (allowNext) { h.textContent = "⚠ 이번 요청은 배포·삭제 같은 위험 명령도 실행돼요. 보내고 나면 다시 꺼져요."; h.className = "comp-hint danger"; return; }
+    if (RA && pcSeenAt >= 0 && !pcOnline() && RA.hint(h, renderHint)) return;
     if (pcSeenAt >= 0 && !pcOnline()) { h.textContent = "PC가 응답하지 않아요. 보내 두면 PC가 켜질 때 실행돼요."; return; }
     if (LOCAL && thinkOn() && !(opts.model in THINK_FIXED)) { h.textContent = "생각한 뒤 답해서 느려요(4호기 수십 초, 1·2호기 2~5분). 대신 더 정확해요."; return; }
     if (MODEL_HINT[opts.model]) { h.textContent = MODEL_HINT[opts.model]; return; }
@@ -1710,10 +1717,16 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     if (!auth) return;
     var mine = items.some(function (x) { return ACTIVE[x.status]; }), any = threads.some(function (t) { return t.active; });
     var ms = mine ? 1500 : any ? 5000 : 30000;
-    if (pcSeenAt >= 0 && !pcOnline()) ms = Math.max(ms, 15000);
+    if (pcSeenAt >= 0 && !pcOnline() && !(RA && items.some(RA.busy))) ms = Math.max(ms, 15000);
     if (err) ms = Math.max(ms, 10000);
     if (document.hidden) { if (!any) return; ms = Math.max(ms, 15000); }
     pollTimer = setTimeout(load, ms);
+  }
+  function renderLead() {
+    $("chips").hidden = apiReady();   // 추천 작업은 모두 PC 가 있어야 하는 일
+    if (LOCAL) $("emptyLead").textContent = "연결한 PC의 로컬 LLM이 답해요. Claude 사용량은 들지 않고, 파일을 읽거나 명령을 실행하지는 못해요. 사진은 붙일 수 있어요.";
+    else if (apiReady()) $("emptyLead").textContent = RA.lead;
+    else $("emptyLead").textContent = (pcInfo && pcInfo.dir ? "연결한 PC" + (pcInfo.pc ? "(" + pcInfo.pc + ")" : "") + "의 " + pcInfo.dir + " 폴더에서" : "연결한 PC에서") + " Claude Code가 일합니다. 아래에서 골라 고쳐 쓰거나 직접 적어 보내세요.";
   }
   function detectDone() {
     var now = {};
@@ -1774,10 +1787,10 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
       }
       pcInfo = r.pc || null;
       $("noPc").hidden = !pcInfo || pcInfo.hasBridge || pcInfo.legacy;
-      if (LOCAL) $("emptyLead").textContent = "연결한 PC의 로컬 LLM이 답해요. Claude 사용량은 들지 않고, 파일을 읽거나 명령을 실행하지는 못해요. 사진은 붙일 수 있어요.";
-      else $("emptyLead").textContent = (pcInfo && pcInfo.dir ? "연결한 PC" + (pcInfo.pc ? "(" + pcInfo.pc + ")" : "") + "의 " + pcInfo.dir + " 폴더에서" : "연결한 PC에서") + " Claude Code가 일합니다. 아래에서 골라 고쳐 쓰거나 직접 적어 보내세요.";
       if (!lite) { $("secAlert").hidden = !r.alerts; $("secAlertText").textContent = "보안 알림 " + r.alerts + "건이 있어요 (로그인 실패·새 기기·막은 명령 등)"; }
       if (typeof r.keep === "boolean" && auth.keep !== r.keep) { auth.keep = r.keep; saveAuth(); }
+      if (RA && auth.user) RA.refresh(api, auth.user, !pcOnline(), liteDone, function () { if (auth) { renderHint(); renderLead(); } });
+      renderLead();
       watchDanger();
       detectDone();
       markRead(curThread());
@@ -1806,12 +1819,12 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
       btn.disabled = true;
       api({ action: "rcCancel", id: x.id }).then(function (r) {
         if (!r.ok) { toast(errMsg(r)); btn.disabled = false; load(); return; }
-        toast(r.status === "canceled" ? "요청을 취소했어요" : "멈추라고 PC에 알렸어요");
+        toast(r.status === "canceled" ? "요청을 취소했어요" : RA && RA.busy(x) ? "곧 멈춰요" : "멈추라고 PC에 알렸어요");
         load();
       });
     }
     if (x.status !== "running") { go(); return; }
-    dialog({ title: "실행 중인 작업을 멈출까요?", text: LOCAL ? "지금까지 쓴 답은 버려져요." : "이미 바뀐 파일은 되돌아가지 않아요.", ok: "멈추기", cancel: "계속 실행", danger: true }).then(function (v) { if (v) go(); });
+    dialog({ title: "실행 중인 작업을 멈출까요?", text: LOCAL || (RA && RA.busy(x)) ? "지금까지 쓴 답은 버려져요." : "이미 바뀐 파일은 되돌아가지 않아요.", ok: "멈추기", cancel: "계속 실행", danger: true }).then(function (v) { if (v) go(); });
   }
   function grow() { var ta = $("prompt"); ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, Math.round(window.innerHeight * 0.3)) + "px"; }
   function loadImg(id, im) {
@@ -1989,7 +2002,13 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
     var sig = sendSig(body);
     body.cid = lastSend && lastSend.sig === sig ? lastSend.cid : newCid();
     lastSend = { sig: sig, cid: body.cid };
+    var viaApi = apiReady() && !allowNext;
+    if (viaApi) body.action = "rcApiAsk";
     api(body, pics.length ? 60000 : 0).then(function (r) {
+      if (!viaApi || r.error !== "pc_on") return r;
+      viaApi = false; body.action = "rcSubmit"; return api(body, pics.length ? 60000 : 0);   // 그사이 PC가 켜졌으면 원래대로 PC로
+    }).then(function (r) {
+      if (viaApi && r.ok) RA.run(api, r.id, function () { lastFull = 0; load(); });
       sending = false;
       if (r.ok) lastSend = null;
       if (!r.ok) {
@@ -2003,7 +2022,7 @@ label.lbl{display:block;font-size:.875rem;font-weight:600;margin:0 0 6px}
       if (r.thread && r.thread !== cur) { if (!cur) { modes[r.thread] = { m: mode, at: Date.now() + skew }; delete modes[""]; saveModes(); } setCur(r.thread); threadSig = ""; }
       pendingFolder = ""; pendingDirs = null; setAllow(false);
       $("prompt").value = ""; pics = []; renderPics(); grow(); updateSend(); justMoved = true;
-      toast(r.dup ? "앞에서 보낸 요청이 이미 들어가 있어서 한 번만 실행해요" : pcOnline() ? "보냈어요. PC가 곧 시작해요" : "보냈어요. PC가 켜지면 실행돼요");
+      toast(r.dup ? "앞에서 보낸 요청이 이미 들어가 있어서 한 번만 실행해요" : viaApi ? "보냈어요. API가 답하는 중이에요" : pcOnline() ? "보냈어요. PC가 곧 시작해요" : "보냈어요. PC가 켜지면 실행돼요");
       load();
     });
   }
