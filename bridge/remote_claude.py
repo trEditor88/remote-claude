@@ -242,7 +242,27 @@ def claude_exe():
     def ver(p):
         v = os.path.basename(os.path.dirname(os.path.dirname(p)))
         return tuple(int(x) if x.isdigit() else 0 for x in v.split('.'))
-    return sorted(hits, key=ver)[-1] if hits else (shutil.which('claude') or 'claude')   # npm 으로 깐 claude.cmd 도 찾음
+    return sorted(hits, key=ver)[-1] if hits else npm_exe(shutil.which('claude') or 'claude')
+
+
+def npm_exe(p):
+    """npm 으로 깐 claude 는 PATH 에 claude.cmd 로 잡힌다. .cmd 는 Windows 가 cmd.exe 로 실행해 요청 글 속 "&명령&" 이 보호 장치 밖에서 실행될 수 있으므로
+    그 옆 패키지 안의 진짜 claude.exe 를 쓴다(2026-12-25). 못 찾으면 그대로 돌려주고 부르는 쪽이 cmd_shim 으로 거절한다."""
+    if not cmd_shim(p):
+        return p
+    exe = os.path.join(os.path.dirname(p), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')
+    return exe if os.path.isfile(exe) and os.path.getsize(exe) > 1_000_000 else p   # 설치가 덜 끝나면 작은 안내 파일만 있음
+
+
+def cmd_shim(p):
+    return os.path.splitext(str(p))[1].lower() in ('.cmd', '.bat', '.ps1')
+
+
+SHIM_ERR = 'PC 의 Claude Code 가 옛 방식(npm claude.cmd)으로 깔려 있어 안전하게 실행할 수 없어요. PC 에서 Claude 데스크톱 앱을 깔거나 npm install -g @anthropic-ai/claude-code 로 새로 깔아 주세요.'
+
+
+# True 면 child_env() 로 띄우는 claude 가 글 속 '@경로' 를 파일로 붙이지 않는다(학습 도우미 워커 다리가 켬: study_worker.py). 원격 요청에는 안 켬(스킬·도우미 목록 안내도 첨부라 함께 사라짐)
+NO_ATTACH = False
 
 
 def child_env():
@@ -252,6 +272,8 @@ def child_env():
     env = {k: v for k, v in os.environ.items()
            if k not in drop and not k.startswith(('CLAUDE_CODE_', 'CLAUDE_AGENT_SDK'))}
     env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8')   # 보호 훅·파이썬 명령이 한글을 cp949 로 읽다 고장 나지 않게
+    if NO_ATTACH:
+        env['CLAUDE_CODE_DISABLE_ATTACHMENTS'] = '1'
     return env
 
 
@@ -282,7 +304,9 @@ def kill_tree(p):
         pass
 
 
-BRIDGE_V = 9   # 9: local-glm(2호기)·local-gemma(5호기)·local-fast4abl(4호기 해제판)을 안다. 8: 음성 받아쓰기(rcTake 응답의 stt·sttHot, 관리자 PC 다리만). 7: 로컬 AI 요청의 mode='think'(생각하기)를 안다. 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
+SUB_FIRST = ('xhigh', 'max')   # '항상 API' 가 켜져 있어도 구독부터(2026-12-25): 한 요청 예산 $3 에 닿아 버리고 구독으로 처음부터 다시 도는 일이 잦음
+EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')   # claude --effort 에 붙일 수 있는 글자 전부(서버 svc/rc/effort.js 와 같은 목록)
+BRIDGE_V = 10   # 10: 노력 고르기(job.effort)를 안다. 9: local-glm(2호기)·local-gemma(5호기)·local-fast4abl(4호기 해제판)을 안다. 8: 음성 받아쓰기(rcTake 응답의 stt·sttHot, 관리자 PC 다리만). 7: 로컬 AI 요청의 mode='think'(생각하기)를 안다. 6: local-dsfree(딥시크 검열 해제판)를 안다. 3: 'Claude 앱으로 보내기'(mode open) 요청을 안다. 4: 로컬 AI(model local-*) 요청을 안다. 5: local-deepseek·local-free 를 안다. 서버는 그보다 옛 다리에 그 요청을 주지 않는다
 SKIP_DIRS = ('__pycache__', 'node_modules', 'gas', 'remote-claude-inbox')
 
 
@@ -349,6 +373,12 @@ def with_files(prompt, paths):
             '(.jpg 기본 앱이 없어 경로만 주면 "앱 선택" 창이 뜸).]']
     head += [f'- {p}' for p in paths]
     return '\n'.join(head) + '\n\n' + ('' if prompt == '(사진)' else prompt)
+
+
+# 2026-12-25: '@' 앞 글자 목록을 따라가던 것(공백·따옴표·괄호…)을 뒤집음. Claude Code 2.1.358 은 。、？！ 뒤의 @ 와 U+FEFF 뒤의 @ 도 파일로 붙인다
+# → 영문·숫자 사이에 낀 @(이메일 a@b.com) 만 남기고 전부 전각으로. 서버 lib/util.js offAt 과 같은 규칙
+AT_RE = re.compile(r'(?<![A-Za-z0-9])@|@(?![A-Za-z0-9])')
+SID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
 
 
 # ── 음성 받아쓰기(v8, 2026-12-14): 사이트 마이크·음성 파일 → 서버(rcSttInit/Part) → 여기서 받아 faster-whisper(rc_stt.py) → rcSttDone ──
@@ -571,8 +601,9 @@ def console_python():
 def guard_settings():
     """원격 요청에만 붙이는 위험 명령 막기 훅(tools/rc_guard.py). 평소 Claude Code 사용에는 영향 없음.
     (Claude Code 의 Windows 격리(sandbox)는 2026-10 현재 이 PC 에서 잠겨 있어(feature gate) 쓰지 못함)
-    -I: 다리 폴더에 둔 fnmatch.py 같은 파일이 보호 장치의 표준 모듈을 가로채지 못하게(2026-10-21 재현)."""
-    return json.dumps({'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [{'type': 'command', 'command': f'"{console_python()}" -I "{GUARD}"', 'timeout': 30}]}]}})
+    -I: 다리 폴더에 둔 fnmatch.py 같은 파일이 보호 장치의 표준 모듈을 가로채지 못하게(2026-10-21 재현).
+    disableSkillShellExecution: 스킬·명령 파일 속 !`명령` 은 훅을 거치지 않고 실행되므로 끈다(2026-12-24 재현). 스킬 글은 그대로 읽히고, 필요한 명령은 Claude 가 Bash 로(훅을 거쳐) 돌린다."""
+    return json.dumps({'disableSkillShellExecution': True, 'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [{'type': 'command', 'command': f'"{console_python()}" -I "{GUARD}"', 'timeout': 30}]}]}})
 
 
 def read_guard(path, seen):
@@ -594,6 +625,8 @@ def guard_works():
         return '다리 폴더에 rc_guard.py 가 없어요'
     probe = os.path.join(ROOT, '__rc_probe__.txt')
     tests = [({'tool_name': 'Bash', 'tool_input': {'command': 'git push origin main  # 한글 확인'}, 'cwd': ROOT}, {'RC_ALLOW_DANGER': '0', 'RC_DIRS': '*'}, 2),
+             ({'tool_name': 'Monitor', 'tool_input': {'command': 'git push origin main'}, 'cwd': ROOT}, {'RC_ALLOW_DANGER': '0', 'RC_DIRS': '*'}, 2),   # 옛 rc_guard 는 Monitor 를 안 봄(2026-12-24)
+             ({'tool_name': 'Write', 'tool_input': {'file_path': probe}, 'cwd': ROOT}, {'RC_ALLOW_DANGER': '1', 'RC_DIRS': '*', 'RC_PLAN': '1'}, 2),   # 읽기만
              ({'tool_name': 'Read', 'tool_input': {'file_path': probe}, 'cwd': CHAT}, {'RC_ALLOW_DANGER': '1', 'RC_DIRS': json.dumps([CHAT])}, 2),
              ({'tool_name': 'Read', 'tool_input': {'file_path': os.path.join(CHAT, 'a.txt')}, 'cwd': CHAT}, {'RC_ALLOW_DANGER': '0', 'RC_DIRS': json.dumps([CHAT])}, 0)]
     try:
@@ -620,8 +653,9 @@ def cap_alert(why):
 
 def api_first_ok(job):
     """'항상 API'(2026-11-25): 서버가 job.api=True 를 준 요청을 처음부터 API 키로 돌려도 되는가.
-    관리자 PC 다리(워커 키, sync.json)만. 잠금 다리·연결 코드 다리(다른 계정)는 서버가 켜 줘도 안 씀."""
-    return job.get('api') is True and bool(AF) and LEGACY_MODE and not LOCKED
+    관리자 PC 다리(워커 키, sync.json)만. 잠금 다리·연결 코드 다리(다른 계정)는 서버가 켜 줘도 안 씀.
+    노력 xhigh·max 도 구독부터(SUB_FIRST). 구독 한도에 걸렸을 때의 API 대체(run_sub)는 다른 노력과 같음."""
+    return job.get('api') is True and bool(AF) and LEGACY_MODE and not LOCKED and job.get('effort') not in SUB_FIRST
 
 
 def run(job, fresh=False):
@@ -783,14 +817,19 @@ def _run(job, fresh=False, api=None):
     bad = guard_works()
     if bad:
         return {'result': '', 'error': ('PC 의 보호 장치가 동작하지 않아 실행하지 않았어요: ' + bad)[:300], 'sec': 0, 'costUsd': 0}
+    exe = claude_exe()
+    if cmd_shim(exe):
+        return {'result': '', 'error': SHIM_ERR, 'sec': 0, 'costUsd': 0}
     paths = save_files(job)
     if job.get('files') and len(paths) < len(job['files']):   # 사진을 못 받았으면 없는 사진에 답하느라 Opus 를 돌리지 않게 멈춘다(로컬 AI 길과 같게, 2026-10-21)
         shutil.rmtree(job_files_dir(job), ignore_errors=True)
         return {'result': '', 'error': '붙인 사진을 PC 가 받지 못했어요. 다시 보내 주세요.', 'sec': 0, 'costUsd': 0}   # API 재실행 안에서 멈춰도 쓴 돈 0 으로 정산
-    prompt = with_files(job['prompt'], paths)
+    # '@경로' 는 claude -p 가 보호 훅을 거치지 않고 그 파일을 읽어 붙인다(2026-12-12 검수 재현: 잠금 다리도 작업 폴더 밖 sync.json 등).
+    # 요청 글의 @ 를 전각 ＠ 로 바꿔 첨부를 끈다(뜻은 그대로 읽힘). 서버 rcTake 도 같은 일을 해 옛 다리 사본도 막는다
+    prompt = with_files(AT_RE.sub('＠', job['prompt']), paths)   # 이메일 모양만 그대로
     if prompt.startswith('-'):
         prompt = ' ' + prompt   # '-' 로 시작하면 claude 가 옵션으로 읽지 않게
-    cmd = [claude_exe(), '-p', prompt, '--output-format', 'stream-json', '--verbose', '--max-turns', '150',
+    cmd = [exe, '-p', prompt, '--output-format', 'stream-json', '--verbose', '--max-turns', '150',
            ]
     guard_log = os.path.join(os.environ.get('TEMP', ROOT), f"rc_guard_{job.get('id', 'x')}.jsonl")
     try:
@@ -813,7 +852,8 @@ def _run(job, fresh=False, api=None):
     # 임시 폴더도 요청마다 따로(다른 세션의 임시 파일·보호 장치 기록을 못 보게). 끝나면 지운다
     job_tmp = os.path.join(os.environ.get('TEMP', ROOT), 'rc_jobs', str(job.get('id') or 'x'))
     os.makedirs(job_tmp, exist_ok=True)
-    env = dict(child_env(), RC_GUARD_LOG=guard_log, RC_LOCKED='1' if LOCKED else '0', RC_ALLOW_DANGER='1' if job.get('allow') and not LOCKED else '0', RC_ROOT=ROOT, RC_DIRS=rc_dirs, RC_SHELL='0' if no_shell else '1')
+    env = dict(child_env(), RC_GUARD_LOG=guard_log, RC_LOCKED='1' if LOCKED else '0', RC_ALLOW_DANGER='1' if job.get('allow') and not LOCKED else '0', RC_ROOT=ROOT, RC_DIRS=rc_dirs, RC_SHELL='0' if no_shell else '1',
+               RC_PLAN='1' if job.get('mode') == 'plan' else '0')   # 읽기만: 훅이 파일 고치기를 막고, 프로젝트의 자동 승인 훅(auto-approve.py)은 비켜섬
     if limited:
         env.update(TEMP=job_tmp, TMP=job_tmp)
     if api:   # API 키로 실행(apiKeyHelper, 키는 환경변수에 안 넣음): 그날 남은 예산만큼만 쓰게 묶는다
@@ -828,12 +868,15 @@ def _run(job, fresh=False, api=None):
     guard_seen, danger = 0, []
     if job.get('model') in ('sonnet', 'opus', 'fable', 'haiku'):
         cmd += ['--model', job['model']]
+    if job.get('effort') in EFFORTS:   # 정해진 글자만 명령줄에 붙인다(서버가 이상한 값을 줘도). 없으면 PC 의 Claude 설정대로
+        cmd += ['--effort', job['effort']]
     # 읽기만 = plan(파일을 고치지 않음). 아니면 묻지 않고 실행하되 위험한 명령은 위의 훅(rc_guard)이 막는다
     cmd += ['--permission-mode', 'plan' if job.get('mode') == 'plan' else 'bypassPermissions']
     if job.get('title'):
         cmd += ['-n', '원격: ' + ' '.join(job['title'].split())[:40]]
     if job.get('sessionId') and not fresh and not str(job['sessionId']).startswith('local-'):   # 로컬 AI 로 이어 온 대화면 새 Claude 세션
-        cmd += ['--resume', job['sessionId']]
+        if SID_RE.match(str(job['sessionId'])):   # UUID 모양만(12-12 검수: '-' 로 시작하는 값이 옵션으로 읽힘)
+            cmd += ['--resume', job['sessionId']]
     if not api:
         sb = 0.0
     t0 = time.time()
@@ -1282,7 +1325,10 @@ def open_in_app(job):
         return {'result': '', 'error': '이 대화의 세션이 작업 폴더 밖에 있어 열지 않았어요.', 'sec': 0}
     title = ''.join(c for c in str(job.get('title') or '대화') if c.isprintable())   # 제어 문자(NUL 등)는 실행 인자에 못 넣으므로 뺀다
     name = ' '.join(('원격: ' + title).split())[:50]
-    cmd = [claude_exe(), '--resume', sid, '--fork-session', '--remote-control', name]
+    exe = claude_exe()
+    if cmd_shim(exe):
+        return {'result': '', 'error': SHIM_ERR, 'sec': 0}
+    cmd = [exe, '--resume', sid, '--fork-session', '--remote-control', name]
     flags = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
     try:
         p = subprocess.Popen(cmd, cwd=cwd, env=child_env(), creationflags=flags, close_fds=True)
@@ -1369,7 +1415,7 @@ def take(no_job=False):
     if not r.get('ok') or not r.get('job'):
         return None
     job = r['job']
-    print(time.strftime('%Y-%m-%d %H:%M:%S'), '받음', job['id'], job.get('model') or '기본', job.get('mode') or '수정 허용',
+    print(time.strftime('%Y-%m-%d %H:%M:%S'), '받음', job['id'], job.get('model') or '기본', *(['노력 ' + job['effort']] if job.get('effort') in EFFORTS else []), job.get('mode') or '수정 허용',
           job['prompt'][:60].replace('\n', ' '), flush=True)
     return job
 
